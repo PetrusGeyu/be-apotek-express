@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>API Testing Dashboard — Apotek Afhiat Farma</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen font-sans">
+
+  <!-- Header -->
+  <header class="bg-slate-800 border-b border-slate-700 px-6 py-4 flex flex-wrap justify-between items-center gap-4">
+    <div>
+      <h1 class="text-xl font-bold text-emerald-400">Apotek Afhiat Farma — API Tester</h1>
+      <p class="text-xs text-slate-400">Pengujian End-to-End Backend Express.js (FEFO & Tesseract OCR)</p>
+    </div>
+    <div class="flex items-center gap-2">
+      <label class="text-xs text-slate-400">Base URL:</label>
+      <input id="baseUrl" type="text" value="http://localhost:3000"
+        class="bg-slate-900 border border-slate-600 rounded px-3 py-1.5 text-sm text-emerald-300 focus:outline-none focus:border-emerald-500" />
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+    <!-- Kolom Kiri: Form Pengujian Endpoint (7 Kolom) -->
+    <div class="lg:col-span-7 space-y-6">
+
+      <!-- 1. Quick Get Endpoints -->
+      <section class="bg-slate-800 border border-slate-700 rounded-xl p-5">
+        <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-400 mb-3">1. Cek Data Master & Monitoring</h2>
+        <div class="flex flex-wrap gap-3">
+          <button onclick="callGet('/api/products')"
+            class="bg-sky-600 hover:bg-sky-500 px-4 py-2 rounded-lg text-sm font-medium transition">
+            GET /api/products
+          </button>
+          <button onclick="callGet('/api/inventory/alerts')"
+            class="bg-amber-600 hover:bg-amber-500 px-4 py-2 rounded-lg text-sm font-medium transition">
+            GET /api/inventory/alerts
+          </button>
+          <button onclick="callGet('/api/sales')"
+            class="bg-indigo-600 hover:bg-indigo-500 px-4 py-2 rounded-lg text-sm font-medium transition">
+            GET /api/sales
+          </button>
+        </div>
+
+        <div class="mt-4 flex gap-2">
+          <input id="batchProductId" type="text" value="PRD001" placeholder="ID Produk (mis. PRD001)"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm w-48" />
+          <button onclick="checkBatches()"
+            class="bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded-lg text-sm font-medium transition">
+            GET Batch FEFO Produk
+          </button>
+        </div>
+      </section>
+
+      <!-- 2. Scan Faktur OCR -->
+      <section class="bg-slate-800 border border-slate-700 rounded-xl p-5">
+        <h2 class="text-sm font-semibold uppercase tracking-wider text-emerald-400 mb-3">2. Scan Faktur Pembelian (OCR)</h2>
+        <form id="scanForm" class="space-y-3">
+          <input id="invoiceFile" type="file" accept="image/*" required
+            class="block w-full text-sm text-slate-300 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-emerald-600 file:text-white hover:file:bg-emerald-500" />
+          <button type="submit"
+            class="bg-emerald-600 hover:bg-emerald-500 px-4 py-2 rounded-lg text-sm font-semibold transition">
+            POST /api/invoices/scan
+          </button>
+        </form>
+      </section>
+
+      <!-- 3. Konfirmasi Faktur Masuk -->
+      <section class="bg-slate-800 border border-slate-700 rounded-xl p-5">
+        <h2 class="text-sm font-semibold uppercase tracking-wider text-teal-400 mb-3">3. Konfirmasi & Simpan Faktur (Stok Masuk)</h2>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
+          <input id="supName" type="text" value="PT. Kimia Farma Trading" placeholder="Nama Supplier"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm" />
+          <input id="invNum" type="text" value="INV-TEST-001" placeholder="No. Faktur"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm" />
+          <input id="invDate" type="date" value="2026-12-06"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm" />
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-3">
+          <input id="invProdId" type="text" value="PRD001" placeholder="ID Produk"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm" />
+          <input id="invQty" type="number" value="5" placeholder="Qty (Box)"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm" />
+          <input id="invPrice" type="number" value="45000" placeholder="Harga Beli"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm" />
+          <input id="invExp" type="date" value="2029-05-01"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm" />
+        </div>
+        <button onclick="confirmInvoice()"
+          class="bg-teal-600 hover:bg-teal-500 px-4 py-2 rounded-lg text-sm font-semibold transition">
+          POST /api/invoices/confirm
+        </button>
+      </section>
+
+      <!-- 4. Transaksi Kasir (FEFO) -->
+      <section class="bg-slate-800 border border-slate-700 rounded-xl p-5">
+        <h2 class="text-sm font-semibold uppercase tracking-wider text-rose-400 mb-3">4. Transaksi Penjualan Kasir (FEFO)</h2>
+        <div class="flex flex-wrap gap-3">
+          <input id="saleProdId" type="text" value="PRD001" placeholder="ID Produk"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm w-40" />
+          <input id="saleQty" type="number" value="2" min="1" placeholder="Jumlah Jual"
+            class="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm w-32" />
+          <button onclick="createSale()"
+            class="bg-rose-600 hover:bg-rose-500 px-4 py-2 rounded-lg text-sm font-semibold transition">
+            POST /api/sales
+          </button>
+        </div>
+      </section>
+
+    </div>
+
+    <!-- Kolom Kanan: Live JSON Response Viewer (5 Kolom) -->
+    <div class="lg:col-span-5">
+      <div class="bg-slate-950 border border-slate-700 rounded-xl p-5 sticky top-6">
+        <div class="flex justify-between items-center mb-3">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-400">Response Output</h2>
+          <span id="statusBadge" class="text-xs px-2.5 py-1 rounded bg-slate-800 text-slate-400">Menunggu request...</span>
+        </div>
+        <pre id="outputBox" class="text-xs text-emerald-300 overflow-auto max-h-[75vh] whitespace-pre-wrap leading-relaxed font-mono">{
+  "info": "Klik salah satu tombol di sebelah kiri untuk menguji endpoint Backend."
+}</pre>
+      </div>
+    </div>
+
+  </main>
+
+  <script>
+    const outputBox = document.getElementById('outputBox');
+    const statusBadge = document.getElementById('statusBadge');
+
+    function getBaseUrl() {
+      return document.getElementById('baseUrl').value.replace(/\/$/, '');
+    }
+
+    function showResponse(status, data) {
+      statusBadge.textContent = `HTTP ${status}`;
+      statusBadge.className = status >= 200 && status < 300
+        ? 'text-xs px-2.5 py-1 rounded bg-emerald-900/60 text-emerald-300 border border-emerald-700'
+        : 'text-xs px-2.5 py-1 rounded bg-rose-900/60 text-rose-300 border border-rose-700';
+      outputBox.textContent = JSON.stringify(data, null, 2);
+    }
+
+    function showLoading(label) {
+      statusBadge.textContent = `Memproses ${label}...`;
+      statusBadge.className = 'text-xs px-2.5 py-1 rounded bg-amber-900/60 text-amber-300';
+      outputBox.textContent = 'Sedang menghubungi server Express.js...';
+    }
+
+    async function callGet(endpoint) {
+      showLoading(endpoint);
+      try {
+        const res = await fetch(`${getBaseUrl()}${endpoint}`);
+        const data = await res.json();
+        showResponse(res.status, data);
+      } catch (err) {
+        showResponse(0, { error: err.message, hint: 'Pastikan server Express menyala & CORS aktif!' });
+      }
+    }
+
+    function checkBatches() {
+      const id = document.getElementById('batchProductId').value.trim();
+      if (!id) return alert('Masukkan ID Produk terlebih dahulu');
+      callGet(`/api/products/${id}/batches`);
+    }
+
+    // 2. Scan Faktur OCR
+    document.getElementById('scanForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fileInput = document.getElementById('invoiceFile');
+      if (!fileInput.files.length) return;
+
+      const formData = new FormData();
+      formData.append('invoice_image', fileInput.files[0]);
+
+      showLoading('POST /api/invoices/scan (OCR)');
+      try {
+        const res = await fetch(`${getBaseUrl()}/api/invoices/scan`, {
+          method: 'POST',
+          body: formData
+        });
+        const data = await res.json();
+        showResponse(res.status, data);
+      } catch (err) {
+        showResponse(0, { error: err.message });
+      }
+    });
+
+    // 3. Konfirmasi Faktur
+    async function confirmInvoice() {
+      const payload = {
+        supplier_name: document.getElementById('supName').value,
+        invoice_number: document.getElementById('invNum').value,
+        purchase_date: document.getElementById('invDate').value,
+        items: [
+          {
+            product_id: document.getElementById('invProdId').value.trim() || null,
+            quantity: Number(document.getElementById('invQty').value),
+            unit: 'Box',
+            buy_price: Number(document.getElementById('invPrice').value),
+            expiry_date: document.getElementById('invExp').value
+          }
+        ]
+      };
+
+      showLoading('POST /api/invoices/confirm');
+      try {
+        const res = await fetch(`${getBaseUrl()}/api/invoices/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        showResponse(res.status, data);
+      } catch (err) {
+        showResponse(0, { error: err.message });
+      }
+    }
+
+    // 4. Transaksi Penjualan FEFO
+    async function createSale() {
+      const payload = {
+        items: [
+          {
+            product_id: document.getElementById('saleProdId').value.trim(),
+            quantity: Number(document.getElementById('saleQty').value)
+          }
+        ]
+      };
+
+      showLoading('POST /api/sales');
+      try {
+        const res = await fetch(`${getBaseUrl()}/api/sales`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        showResponse(res.status, data);
+      } catch (err) {
+        showResponse(0, { error: err.message });
+      }
+    }
+  </script>
+</body>
+</html>
