@@ -1,16 +1,39 @@
 const db = require('../config/db');
 
-/**
- * Mencatat transaksi penjualan & mengurangi stok otomatis dengan metode FEFO
- * POST /api/sales
- */
+// GET /api/sales — Ambil daftar riwayat transaksi penjualan
+async function getSales(req, res) {
+  try {
+    const [rows] = await db.query(`
+      SELECT 
+        s.id AS sale_id,
+        s.transaction_date,
+        s.grand_total,
+        COUNT(si.id) AS total_items
+      FROM sales s
+      LEFT JOIN sale_items si ON s.id = si.sale_id
+      GROUP BY s.id
+      ORDER BY s.transaction_date DESC
+      LIMIT 100
+    `);
+
+    return res.json({
+      status: 'success',
+      total: rows.length,
+      data: rows,
+    });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', message: error.message });
+  }
+}
+
+// POST /api/sales — Catat transaksi penjualan kasir dengan pemotongan stok FEFO
 async function createSale(req, res) {
-  const { items, transaction_date } = req.body;
+  const { items } = req.body;
 
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({
       status: 'fail',
-      message: 'Minimal 1 item penjualan wajib diisi.',
+      message: 'Daftar item penjualan (items) tidak boleh kosong.',
     });
   }
 
@@ -19,130 +42,101 @@ async function createSale(req, res) {
     await conn.beginTransaction();
 
     const saleId = `TRX-${Date.now()}`;
-    const trxDate = transaction_date || new Date().toISOString().slice(0, 19).replace('T', ' ');
     let grandTotal = 0;
+    const allocatedDetails = [];
 
-    // 1. Buat header transaksi terlebih dahulu
     await conn.query(
-      'INSERT INTO sales (id, transaction_date, grand_total) VALUES (?, ?, 0)',
-      [saleId, trxDate]
+      'INSERT INTO sales (id, transaction_date, grand_total) VALUES (?, NOW(), 0)',
+      [saleId]
     );
 
-    const processedBatches = [];
-
-    // 2. Proses tiap item dengan alokasi stok FEFO (expiry_date ASC)
     for (const item of items) {
-      const { product_id, quantity } = item;
-      let remainingQty = Number(quantity) || 0;
+      const productId = String(item.product_id || '').trim().toUpperCase();
+      const qtyNeeded = Number(item.quantity);
 
-      if (!product_id || remainingQty <= 0) {
-        throw new Error(`Data item tidak valid untuk product_id: ${product_id}`);
+      if (!productId || !Number.isFinite(qtyNeeded) || qtyNeeded <= 0) {
+        throw new Error('Setiap item harus memiliki product_id dan quantity > 0.');
       }
 
-      // Ambil info harga & satuan produk
       const [prodRows] = await conn.query(
-        'SELECT name, sell_unit, sell_price FROM products WHERE id = ? AND is_active = TRUE',
-        [product_id]
+        'SELECT id, name, sell_price FROM products WHERE id = ? AND is_active = TRUE',
+        [productId]
       );
       if (prodRows.length === 0) {
-        throw new Error(`Produk ${product_id} tidak ditemukan atau tidak aktif.`);
+        throw new Error(`Produk ${productId} tidak ditemukan.`);
       }
-
       const product = prodRows[0];
-      const unitPrice = item.unit_price !== undefined ? Number(item.unit_price) : Number(product.sell_price);
 
-      // Ambil batch yang masih memiliki stok, urutkan dari kedaluwarsa tercepat (FEFO)
-      // Gunakan FOR UPDATE agar aman dari race condition saat transaksi bersamaan
+      // Ambil batch stok diurutkan dari kedaluwarsa paling awal (FEFO)
       const [batches] = await conn.query(
-        `SELECT id, batch_number, current_qty, expiry_date 
-         FROM stock_batches 
-         WHERE product_id = ? AND current_qty > 0 
-         ORDER BY expiry_date ASC, id ASC 
+        `SELECT id, batch_number, current_qty, expiry_date
+         FROM stock_batches
+         WHERE product_id = ? AND current_qty > 0
+         ORDER BY expiry_date ASC
          FOR UPDATE`,
-        [product_id]
+        [productId]
       );
 
       const totalAvailable = batches.reduce((sum, b) => sum + Number(b.current_qty), 0);
-      if (totalAvailable < remainingQty) {
+      if (totalAvailable < qtyNeeded) {
         throw new Error(
-          `Stok ${product.name} (${product_id}) tidak mencukupi. Tersedia: ${totalAvailable}, diminta: ${remainingQty}`
+          `Stok ${product.name} (${productId}) tidak mencukupi. Tersedia: ${totalAvailable}, diminta: ${qtyNeeded}.`
         );
       }
 
-      // Potong stok batch demi batch sampai kebutuhan terpenuhi
+      let remaining = qtyNeeded;
       for (const batch of batches) {
-        if (remainingQty <= 0) break;
+        if (remaining <= 0) break;
 
-        const deductQty = Math.min(Number(batch.current_qty), remainingQty);
-        const subtotal = deductQty * unitPrice;
+        const take = Math.min(Number(batch.current_qty), remaining);
+        const subtotal = take * Number(product.sell_price);
         grandTotal += subtotal;
 
-        // Kurangi stok di batch ini
         await conn.query(
           'UPDATE stock_batches SET current_qty = current_qty - ? WHERE id = ?',
-          [deductQty, batch.id]
+          [take, batch.id]
         );
 
-        // Catat detail item penjualan beserta batch_id yang terpotong
         await conn.query(
-          `INSERT INTO sale_items (sale_id, product_id, batch_id, quantity, unit, unit_price, subtotal) 
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [saleId, product_id, batch.id, deductQty, product.sell_unit, unitPrice, subtotal]
+          `INSERT INTO sale_items (sale_id, product_id, batch_id, quantity, unit_price, subtotal)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [saleId, productId, batch.id, take, product.sell_price, subtotal]
         );
 
-        processedBatches.push({
-          product_id,
+        allocatedDetails.push({
+          product_id: productId,
           product_name: product.name,
           batch_id: batch.id,
-          batch_number: batch.batch_number,
           expiry_date: batch.expiry_date,
-          deducted_qty: deductQty,
+          quantity_deducted: take,
           subtotal,
         });
 
-        remainingQty -= deductQty;
+        remaining -= take;
       }
     }
 
-    // 3. Perbarui grand_total pada tabel sales
     await conn.query('UPDATE sales SET grand_total = ? WHERE id = ?', [grandTotal, saleId]);
-
     await conn.commit();
 
     return res.status(201).json({
       status: 'success',
-      message: 'Transaksi penjualan berhasil dicatat menggunakan metode FEFO!',
+      message: 'Transaksi penjualan berhasil dicatat menggunakan metode FEFO.',
       data: {
         sale_id: saleId,
-        transaction_date: trxDate,
         grand_total: grandTotal,
-        allocations: processedBatches,
+        allocations: allocatedDetails,
       },
     });
   } catch (error) {
     await conn.rollback();
-    return res.status(400).json({
-      status: 'fail',
-      message: error.message,
-    });
+    return res.status(400).json({ status: 'fail', message: error.message });
   } finally {
     conn.release();
   }
 }
 
-/**
- * Mengambil riwayat transaksi penjualan terbaru
- * GET /api/sales
- */
-async function getAllSales(req, res) {
-  try {
-    const [rows] = await db.query(
-      'SELECT id, transaction_date, grand_total FROM sales ORDER BY transaction_date DESC LIMIT 50'
-    );
-    return res.json({ status: 'success', total: rows.length, data: rows });
-  } catch (error) {
-    return res.status(500).json({ status: 'error', message: error.message });
-  }
-}
-
-module.exports = { createSale, getAllSales };
+module.exports = {
+  getSales,
+  createSale,
+};
