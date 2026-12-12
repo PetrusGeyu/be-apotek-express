@@ -5,6 +5,21 @@
 **Format Data:** `application/json` (kecuali unggah gambar faktur menggunakan `multipart/form-data`)
 
 ---
+## 0. Autentikasi & Hak Akses (JWT)
+
+Seluruh endpoint transaksi dan pengelolaan data wajib menyertakan header berikut:
+`Authorization: Bearer <token>`
+
+### 0.1 Registrasi Akun Baru
+* **Endpoint:** `POST /api/auth/register`
+* **Request Body:**
+```json
+{
+  "name": "Apoteker Petrus",
+  "username": "admin",
+  "password": "password123",
+  "role": "ADMIN"
+}
 
 ## 1. Master Produk & Pelacakan Batch (FEFO)
 
