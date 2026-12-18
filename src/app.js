@@ -80,30 +80,12 @@ app.get('/api/history', verifyToken, fe.feGetHistory);
 app.get('/api/history/export.csv', verifyToken, fe.feExportHistoryCsv);
 
 // ==========================================
-// 6. SARAN ORDER / PROCUREMENT & AI FALLBACK
+// 6. SARAN ORDER / PROCUREMENT & AI MODAL v2.0.0
 // ==========================================
 app.get('/api/procurement', verifyToken, fe.feGetProcurement);
-app.get('/api/procurement/status', (req, res) =>
-  res.json({ status: 'ok', ai: { status: 'fallback', engine: 'express-moving-average' } })
-);
-app.get('/api/procurement/insights', (req, res) =>
-  res.json({ status: 'ok', source: 'express', data: { model_evaluation: null } })
-);
-app.post('/api/procurement/refresh', verifyToken, (req, res) =>
-  res.json({
-    status: 'ok',
-    source: 'local_fallback',
-    active_model: 'MovingAverage',
-    message: 'Saran order berhasil diperbarui dari database MariaDB.',
-  })
-);
-app.post('/api/chatbot', verifyToken, (req, res) =>
-  res.json({
-    status: 'ok',
-    reply: 'Layanan asisten AI sedang dalam mode cadangan. Gunakan menu Dasbor, Data Produk, Stok Masuk/Keluar, atau Saran Order untuk mengelola inventaris.',
-    source: 'express_fallback',
-  })
-);
+app.get('/api/procurement/status', fe.feGetProcurementStatus);
+app.get('/api/procurement/insights', fe.feGetProcurementInsights);
+app.post('/api/procurement/refresh', verifyToken, fe.feRefreshProcurement);
 
 // ==========================================
 // 7. ROUTES UTAMA STANDAR (Sesuai API_DOCS.md)

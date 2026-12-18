@@ -5,6 +5,12 @@ const { extractTextFromImage, parseAndMatchInvoice } = require('../services/invo
 
 const JWT_SECRET = process.env.JWT_SECRET || 'rahasia_apotek_afhiat_farma_2026';
 
+const {
+  getWibDateString,
+  checkAiHealth,
+  predictBatch,
+} = require('../services/aiClient');
+
 function mapUserForFe(user) {
   return {
     id: user.id,
@@ -799,81 +805,347 @@ async function feExportHistoryCsv(req, res) {
     return res.status(500).json({ message: err.message });
   }
 }
+// ==========================================
+// 6. PROCUREMENT & AI FORECASTING (Modal v2.0.0)
+// ==========================================
+const AI_CACHE_TTL_MS = Math.max(0, Number(process.env.AI_CACHE_TTL_MS) || 5 * 60 * 1000);
+let procurementCache = {
+  expiresAt: 0,
+  date: null,
+  payload: null,
+};
 
-// ==========================================
-// 7. PROCUREMENT & CHATBOT FALLBACK
-// ==========================================
+function buildLastNDates(endDateStr, days = 28) {
+  const [y, m, d] = endDateStr.split('-').map(Number);
+  const dates = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const dt = new Date(Date.UTC(y, m - 1, d - i));
+    dates.push(dt.toISOString().slice(0, 10));
+  }
+  return dates;
+}
+
+function buildLocalFallbackRow(p, nowIso, metode = 'MovingAverage_Express') {
+  const stok = Math.max(0, Number(p.stok_saat_ini) || 0);
+  const min = Number(p.stok_minimum) || 10;
+  const safety = Number(p.safety_stock) || 5;
+  const lt = Number(p.lead_time_days) || 2;
+  const predNeed = Math.round(min * 0.9 * 100) / 100;
+  const target = Math.max(min + safety, Math.ceil(predNeed + safety));
+
+  let statusPrioritas = 'aman';
+  let rekomendasiBeli = 0;
+  if (stok <= safety || stok < min) {
+    statusPrioritas = 'kritis';
+    rekomendasiBeli = Math.max(1, target - stok);
+  } else if (stok <= min + safety) {
+    statusPrioritas = 'perlu_pesan';
+    rekomendasiBeli = Math.max(0, target - stok);
+  }
+
+  return {
+    id_produk: p.id_produk,
+    nama_produk: p.nama_produk,
+    kategori: p.kategori,
+    satuan: p.satuan,
+    stok_saat_ini: stok,
+    stok_minimum: min,
+    prediksi_kebutuhan: predNeed,
+    safety_stock: safety,
+    safety_stock_db: safety,
+    lead_time_hari: lt,
+    rekomendasi_beli: rekomendasiBeli,
+    status_prioritas: statusPrioritas,
+    metode_prediksi: metode,
+    segmen: null,
+    status_restock: null,
+    pred_h1: null,
+    pred_h2: null,
+    pred_h3: null,
+    pred_3d_sum: null,
+    demand_3d_p50: null,
+    buffer_3d_p80: null,
+    demand_3d_p90: null,
+    generated_at: nowIso,
+    nama_supplier: null,
+  };
+}
+
+function mapAiPredictionToRow(p, pred, nowIso) {
+  const statusRestock = pred?.status_restock;
+  const segmen = pred?.segmen || 'Unknown_New_SKU';
+
+  // Fallback lokal untuk SKU di luar 589 registry atau stok null
+  if (
+    !pred ||
+    statusRestock === 'Data Belum Cukup' ||
+    statusRestock === 'Stok Belum Diketahui' ||
+    segmen === 'Unknown_New_SKU'
+  ) {
+    return {
+      ...buildLocalFallbackRow(p, nowIso, 'Fallback_Local (SKU Baru)'),
+      segmen,
+      status_restock: statusRestock || 'Data Belum Cukup',
+    };
+  }
+
+  const stok = Math.max(0, Number(p.stok_saat_ini) || 0);
+  const min = Number(p.stok_minimum) || 10;
+  const safetyDb = Number(p.safety_stock) || 5;
+  const lt = Number(p.lead_time_days) || 2;
+
+  const statusMap = {
+    'Order Now': 'kritis',
+    Monitor: 'perlu_pesan',
+    Sufficient: 'aman',
+  };
+  const statusPrioritas = statusMap[statusRestock] || 'aman';
+
+  const predSum = Number(pred.pred_3d_sum) || 0;
+  const p50 = Number(pred.demand_3d_p50) || 0;
+  const p80 = Number(pred.buffer_3d_p80) || 0;
+  const p90 = Number(pred.demand_3d_p90) || 0;
+  const bufferGap = Math.max(0, Math.round((p80 - p50) * 100) / 100);
+
+  return {
+    id_produk: p.id_produk,
+    nama_produk: p.nama_produk,
+    kategori: p.kategori,
+    satuan: p.satuan,
+    stok_saat_ini: stok,
+    stok_minimum: min,
+    prediksi_kebutuhan: Math.round(predSum * 100) / 100,
+    safety_stock: bufferGap,
+    safety_stock_db: safetyDb,
+    lead_time_hari: lt,
+    rekomendasi_beli: Math.max(0, Number(pred.rekomendasi_restock_qty) || 0),
+    status_prioritas: statusPrioritas,
+    metode_prediksi: segmen,
+    segmen,
+    status_restock: statusRestock,
+    pred_h1: Number(pred.pred_h1) || 0,
+    pred_h2: Number(pred.pred_h2) || 0,
+    pred_h3: Number(pred.pred_h3) || 0,
+    pred_3d_sum: predSum,
+    demand_3d_p50: p50,
+    buffer_3d_p80: p80,
+    demand_3d_p90: p90,
+    generated_at: nowIso,
+    nama_supplier: null,
+  };
+}
+
+async function computeProcurementData({ forceRefresh = false } = {}) {
+  const todayWib = getWibDateString();
+  const nowMs = Date.now();
+
+  if (
+    !forceRefresh &&
+    procurementCache.payload &&
+    procurementCache.date === todayWib &&
+    procurementCache.expiresAt > nowMs
+  ) {
+    return procurementCache.payload;
+  }
+
+  // Patuh ONLY_FULL_GROUP_BY TiDB Cloud
+  const [products] = await db.query(`
+    SELECT
+      p.id AS id_produk,
+      p.name AS nama_produk,
+      COALESCE(c.name, 'Lainnya') AS kategori,
+      p.sell_unit AS satuan,
+      p.min_stock AS stok_minimum,
+      p.safety_stock,
+      p.lead_time_days,
+      COALESCE(SUM(sb.current_qty), 0) AS stok_saat_ini
+    FROM products p
+    LEFT JOIN categories c ON p.category_id = c.id
+    LEFT JOIN stock_batches sb ON p.id = sb.product_id AND sb.current_qty > 0
+    WHERE p.is_active = TRUE
+    GROUP BY p.id, p.name, c.name, p.sell_unit, p.min_stock, p.safety_stock, p.lead_time_days
+  `);
+
+  const [[ltRow]] = await db.query(
+    'SELECT COALESCE(AVG(lead_time_days), 2) AS avg_lt FROM suppliers'
+  );
+  const avgLeadTime = Math.round((Number(ltRow?.avg_lt) || 2) * 10) / 10;
+
+  // Ambil riwayat penjualan 28 hari terakhir (WIB) untuk fitur rolling live
+  const dateList = buildLastNDates(todayWib, 28);
+  const startDate = dateList[0];
+  const [sales28Rows] = await db.query(
+    `SELECT
+       si.product_id AS id_produk,
+       DATE_FORMAT(s.transaction_date, '%Y-%m-%d') AS tanggal,
+       SUM(si.quantity) AS total_qty
+     FROM sale_items si
+     JOIN sales s ON si.sale_id = s.id
+     WHERE DATE(s.transaction_date) BETWEEN ? AND ?
+     GROUP BY si.product_id, DATE_FORMAT(s.transaction_date, '%Y-%m-%d')`,
+    [startDate, todayWib]
+  );
+
+  // Kirim riwayat 28 hari hanya jika DB benar-benar memiliki transaksi live di rentang ini
+  const hasLiveSalesWindow = sales28Rows.length > 0;
+  const salesMatrix = new Map();
+  if (hasLiveSalesWindow) {
+    for (const r of sales28Rows) {
+      let byDate = salesMatrix.get(r.id_produk);
+      if (!byDate) {
+        byDate = new Map();
+        salesMatrix.set(r.id_produk, byDate);
+      }
+      byDate.set(r.tanggal, Math.max(0, Number(r.total_qty) || 0));
+    }
+  }
+
+  const nowIso = new Date().toISOString().slice(0, 19);
+  let source = 'ai_service';
+  let activeModel = 'Modal_Forecast_v2_Segmented (H+1..H+3)';
+  let aiSummaryStatus = null;
+  let aiError = null;
+  let rows = [];
+
+  try {
+    const batchItems = products.map((p) => {
+      const item = {
+        id_obat: p.id_produk,
+        stok_saat_ini: Math.max(0, Number(p.stok_saat_ini) || 0),
+        tanggal_prediksi: todayWib,
+      };
+      if (hasLiveSalesWindow) {
+        const byDate = salesMatrix.get(p.id_produk);
+        item.riwayat_penjualan_harian = dateList.map((tgl) => (byDate ? byDate.get(tgl) || 0 : 0));
+      }
+      return item;
+    });
+
+    const batchRes = await predictBatch(batchItems);
+    const predMap = new Map(batchRes.predictions.map((pr) => [pr.id_obat, pr]));
+    aiSummaryStatus = batchRes.summary_status;
+
+    rows = products.map((p) => mapAiPredictionToRow(p, predMap.get(p.id_produk), nowIso));
+  } catch (err) {
+    source = 'local_fallback';
+    activeModel = 'MovingAverage_Express';
+    aiError = err.message;
+    console.warn('[AI Fallback]', err.message);
+    rows = products.map((p) => buildLocalFallbackRow(p, nowIso, activeModel));
+  }
+
+  const rank = { kritis: 0, perlu_pesan: 1, aman: 2 };
+  rows.sort(
+    (a, b) =>
+      (rank[a.status_prioritas] ?? 2) - (rank[b.status_prioritas] ?? 2) ||
+      b.rekomendasi_beli - a.rekomendasi_beli
+  );
+
+  // Rekap jumlah SKU per segmen model untuk insight dashboard
+  const segmentCounts = {};
+  for (const r of rows) {
+    const key = r.segmen || r.metode_prediksi;
+    segmentCounts[key] = (segmentCounts[key] || 0) + 1;
+  }
+
+  const payload = {
+    source,
+    active_model: activeModel,
+    horizon_days: source === 'ai_service' ? 3 : 9,
+    tanggal_prediksi: todayWib,
+    live_history_sent: hasLiveSalesWindow,
+    ...(aiError ? { ai_error: aiError } : {}),
+    data: rows,
+    summary: {
+      total_produk: rows.length,
+      kritis: rows.filter((r) => r.status_prioritas === 'kritis').length,
+      perlu_pesan: rows.filter((r) => r.status_prioritas === 'perlu_pesan').length,
+      aman: rows.filter((r) => r.status_prioritas === 'aman').length,
+      total_rekomendasi_beli: rows.reduce((a, r) => a + r.rekomendasi_beli, 0),
+      rata_rata_lead_time: avgLeadTime,
+      ai_status_breakdown: aiSummaryStatus,
+      segment_breakdown: segmentCounts,
+    },
+    generated_at: nowIso,
+  };
+
+  // Cache hasil AI saja; jika sedang fallback, biarkan request berikutnya coba AI lagi
+  if (source === 'ai_service') {
+    procurementCache = {
+      expiresAt: Date.now() + AI_CACHE_TTL_MS,
+      date: todayWib,
+      payload,
+    };
+  }
+
+  return payload;
+}
+
 async function feGetProcurement(req, res) {
   try {
-    const [products] = await db.query(`
-      SELECT p.id AS id_produk, p.name AS nama_produk, COALESCE(c.name, '-') AS kategori,
-             p.sell_unit AS satuan, p.min_stock AS stok_minimum, p.safety_stock, p.lead_time_days,
-             COALESCE(SUM(sb.current_qty), 0) AS stok_saat_ini
-      FROM products p
-      LEFT JOIN categories c ON p.category_id = c.id
-      LEFT JOIN stock_batches sb ON p.id = sb.product_id AND sb.current_qty > 0
-      WHERE p.is_active = TRUE
-      GROUP BY
-        p.id, p.name, c.name, p.sell_unit, p.min_stock, p.safety_stock, p.lead_time_days
-    `);
-
-    const now = new Date().toISOString().slice(0, 19);
-    const rows = products.map((p) => {
-      const stok = Number(p.stok_saat_ini);
-      const min = Number(p.stok_minimum) || 10;
-      const safety = Number(p.safety_stock) || 5;
-      const lt = Number(p.lead_time_days) || 2;
-      const predNeed = Math.round(min * 0.9 * 100) / 100;
-      const target = Math.max(min + safety, Math.ceil(predNeed + safety));
-
-      let statusPrioritas = 'aman';
-      let rekomendasiBeli = 0;
-      if (stok <= safety || stok < min) {
-        statusPrioritas = 'kritis';
-        rekomendasiBeli = Math.max(1, target - stok);
-      } else if (stok <= min + safety) {
-        statusPrioritas = 'perlu_pesan';
-        rekomendasiBeli = Math.max(0, target - stok);
-      }
-
-      return {
-        id_produk: p.id_produk,
-        nama_produk: p.nama_produk,
-        kategori: p.kategori,
-        satuan: p.satuan,
-        stok_saat_ini: stok,
-        stok_minimum: min,
-        prediksi_kebutuhan: predNeed,
-        safety_stock: safety,
-        lead_time_hari: lt,
-        rekomendasi_beli: rekomendasiBeli,
-        status_prioritas: statusPrioritas,
-        metode_prediksi: 'MovingAverage_Express',
-        generated_at: now,
-        nama_supplier: null,
-      };
-    });
-
-    const rank = { kritis: 0, perlu_pesan: 1, aman: 2 };
-    rows.sort((a, b) => (rank[a.status_prioritas] ?? 2) - (rank[b.status_prioritas] ?? 2) || b.rekomendasi_beli - a.rekomendasi_beli);
-
-    return res.json({
-      data: rows,
-      summary: {
-        total_produk: rows.length,
-        kritis: rows.filter((r) => r.status_prioritas === 'kritis').length,
-        perlu_pesan: rows.filter((r) => r.status_prioritas === 'perlu_pesan').length,
-        aman: rows.filter((r) => r.status_prioritas === 'aman').length,
-        total_rekomendasi_beli: rows.reduce((a, r) => a + r.rekomendasi_beli, 0),
-        rata_rata_lead_time: 2,
-      },
-      generated_at: now,
-    });
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const result = await computeProcurementData({ forceRefresh });
+    return res.json(result);
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
 }
 
+async function feGetProcurementStatus(req, res) {
+  try {
+    const health = await checkAiHealth(10000);
+    return res.json({
+      status: 'ok',
+      ai: { status: 'ok', service: 'modal-forecast-v2', ...health },
+    });
+  } catch (err) {
+    return res.json({
+      status: 'ok',
+      ai: { status: 'fallback', engine: 'express-moving-average', detail: err.message },
+    });
+  }
+}
+
+async function feGetProcurementInsights(req, res) {
+  try {
+    const result = await computeProcurementData({ forceRefresh: false });
+    return res.json({
+      status: 'ok',
+      source: result.source,
+      data: {
+        active_model: result.active_model,
+        horizon_days: result.horizon_days,
+        tanggal_prediksi: result.tanggal_prediksi,
+        live_history_sent: result.live_history_sent,
+        segment_breakdown: result.summary.segment_breakdown,
+        ai_status_breakdown: result.summary.ai_status_breakdown,
+        model_evaluation: null, // /health belum mendefinisikan skema metrik evaluasi tetap di OpenAPI
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+}
+
+async function feRefreshProcurement(req, res) {
+  try {
+    const result = await computeProcurementData({ forceRefresh: true });
+    return res.json({
+      status: 'ok',
+      source: result.source,
+      active_model: result.active_model,
+      live_history_sent: result.live_history_sent,
+      summary: result.summary,
+      generated_at: result.generated_at,
+      message:
+        result.source === 'ai_service'
+          ? 'Prediksi AI Modal v2.0.0 berhasil diperbarui.'
+          : 'Layanan AI sedang tidak tersedia; menggunakan fallback lokal.',
+    });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+}
 module.exports = {
   feLogin,
   feMe,
@@ -893,5 +1165,8 @@ module.exports = {
   feCreateStockOut,
   feGetHistory,
   feExportHistoryCsv,
-  feGetProcurement,
+ feGetProcurement,
+  feGetProcurementStatus,
+  feGetProcurementInsights,
+  feRefreshProcurement,
 };
