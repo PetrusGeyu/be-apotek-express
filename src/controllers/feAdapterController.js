@@ -86,7 +86,8 @@ async function feDashboard(req, res) {
       LEFT JOIN categories c ON p.category_id = c.id
       LEFT JOIN stock_batches sb ON p.id = sb.product_id AND sb.current_qty > 0
       WHERE p.is_active = TRUE
-      GROUP BY p.id
+      GROUP BY
+        p.id, p.name, c.name, p.sell_unit, p.min_stock, p.safety_stock, p.lead_time_days
     `);
 
     const [[{ total_supplier }]] = await db.query('SELECT COUNT(*) AS total_supplier FROM suppliers');
@@ -269,7 +270,8 @@ async function feGetProducts(req, res) {
       LEFT JOIN categories c ON p.category_id = c.id
       LEFT JOIN stock_batches sb ON p.id = sb.product_id AND sb.current_qty > 0
       WHERE p.is_active = TRUE
-      GROUP BY p.id
+      GROUP BY
+        p.id, p.name, c.name, p.sell_unit, p.buy_unit, p.pack_content, p.sell_price, p.min_stock
       ORDER BY p.id ASC
     `);
 
@@ -421,7 +423,7 @@ async function feGetSuppliers(req, res) {
              COUNT(pi.id) AS jumlah_pengiriman
       FROM suppliers s
       LEFT JOIN purchase_invoices pi ON s.id = pi.supplier_id
-      GROUP BY s.id
+      GROUP BY s.id, s.name, s.contact, s.address, s.lead_time_days
       ORDER BY s.name ASC
     `);
     const avg = rows.length
@@ -811,7 +813,8 @@ async function feGetProcurement(req, res) {
       LEFT JOIN categories c ON p.category_id = c.id
       LEFT JOIN stock_batches sb ON p.id = sb.product_id AND sb.current_qty > 0
       WHERE p.is_active = TRUE
-      GROUP BY p.id
+      GROUP BY
+        p.id, p.name, c.name, p.sell_unit, p.min_stock, p.safety_stock, p.lead_time_days
     `);
 
     const now = new Date().toISOString().slice(0, 19);

@@ -12,7 +12,9 @@ async function getAllProducts(req, res) {
       LEFT JOIN categories c ON p.category_id = c.id
       LEFT JOIN stock_batches sb ON p.id = sb.product_id AND sb.current_qty > 0
       WHERE p.is_active = TRUE
-      GROUP BY p.id
+      GROUP BY
+        p.id, p.category_id, p.name, c.name, p.sell_unit, p.buy_unit,
+        p.pack_content, p.sell_price, p.min_stock, p.safety_stock, p.lead_time_days
       ORDER BY p.name ASC
     `);
     res.json({ status: 'success', total: rows.length, data: rows });

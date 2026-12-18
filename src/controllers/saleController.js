@@ -11,7 +11,7 @@ async function getSales(req, res) {
         COUNT(si.id) AS total_items
       FROM sales s
       LEFT JOIN sale_items si ON s.id = si.sale_id
-      GROUP BY s.id
+      GROUP BY s.id, s.transaction_date, s.grand_total
       ORDER BY s.transaction_date DESC
       LIMIT 100
     `);

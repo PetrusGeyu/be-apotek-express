@@ -28,7 +28,8 @@ async function getInventoryAlerts(req, res) {
       LEFT JOIN categories c ON p.category_id = c.id
       LEFT JOIN stock_batches sb ON p.id = sb.product_id AND sb.current_qty > 0
       WHERE p.is_active = TRUE
-      GROUP BY p.id
+      GROUP BY
+        p.id, p.name, c.name, p.sell_unit, p.min_stock, p.safety_stock, p.lead_time_days
       HAVING current_stock <= p.min_stock
       ORDER BY current_stock ASC
     `);
