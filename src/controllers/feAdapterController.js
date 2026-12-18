@@ -1002,7 +1002,7 @@ async function computeProcurementData({ forceRefresh = false } = {}) {
 
   const nowIso = new Date().toISOString().slice(0, 19);
   let source = 'ai_service';
-  let activeModel = 'Modal_Forecast_v2_Segmented (H+1..H+3)';
+ let activeModel = 'v2.0-custom-split-hybrid';
   let aiSummaryStatus = null;
   let aiError = null;
   let rows = [];
@@ -1108,18 +1108,40 @@ async function feGetProcurementStatus(req, res) {
 
 async function feGetProcurementInsights(req, res) {
   try {
-    const result = await computeProcurementData({ forceRefresh: false });
+    const [resultSettled, healthSettled] = await Promise.allSettled([
+      computeProcurementData({ forceRefresh: false }),
+      checkAiHealth(8000),
+    ]);
+
+    if (resultSettled.status !== 'fulfilled') {
+      throw resultSettled.reason;
+    }
+
+    const result = resultSettled.value;
+    const health = healthSettled.status === 'fulfilled' ? healthSettled.value : null;
+    const wapeMatch = health?.notes?.evaluation_caveat?.match(/WAPE\s+([\d.]+)%/i);
+
+    const modelEvaluation = health
+      ? {
+          model_version: health.model_version || result.active_model,
+          trained_until: health.trained_until || null,
+          total_registered_skus: Number(health.total_registered_skus) || null,
+          aggregate_daily_wape_pct: wapeMatch ? Number(wapeMatch[1]) : null,
+          notes: health.notes || null,
+        }
+      : null;
+
     return res.json({
       status: 'ok',
       source: result.source,
       data: {
-        active_model: result.active_model,
+        active_model: health?.model_version || result.active_model,
         horizon_days: result.horizon_days,
         tanggal_prediksi: result.tanggal_prediksi,
         live_history_sent: result.live_history_sent,
         segment_breakdown: result.summary.segment_breakdown,
         ai_status_breakdown: result.summary.ai_status_breakdown,
-        model_evaluation: null, // /health belum mendefinisikan skema metrik evaluasi tetap di OpenAPI
+        model_evaluation: modelEvaluation,
       },
     });
   } catch (err) {
