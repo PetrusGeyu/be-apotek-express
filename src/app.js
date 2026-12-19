@@ -93,6 +93,7 @@ app.post('/api/procurement/refresh', verifyToken, fe.feRefreshProcurement);
 app.use('/api/invoices', invoiceRoutes);
 app.use('/api/sales', saleRoutes);
 app.use('/api/inventory', inventoryRoutes);
+app.post('/api/chatbot', verifyToken, fe.feChatbot);
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {

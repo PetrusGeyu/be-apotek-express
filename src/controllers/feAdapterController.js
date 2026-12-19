@@ -2,7 +2,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('../config/db');
 const { extractTextFromImage, parseAndMatchInvoice } = require('../services/invoiceOcrService');
-
+const { answerChatbot } = require('../services/chatbotService');
 const JWT_SECRET = process.env.JWT_SECRET || 'rahasia_apotek_afhiat_farma_2026';
 
 const {
@@ -1168,6 +1168,44 @@ async function feRefreshProcurement(req, res) {
     return res.status(500).json({ status: 'error', message: err.message });
   }
 }
+
+// ==========================================
+// 7. CHATBOT ASISTEN INVENTARIS (Gemini + Live DB)
+// ==========================================
+async function getProcurementSnapshotForChat({ allowLiveFetch = false } = {}) {
+  if (procurementCache.payload && procurementCache.expiresAt > Date.now()) {
+    return procurementCache.payload;
+  }
+  if (!allowLiveFetch) return null;
+
+  return Promise.race([
+    computeProcurementData({ forceRefresh: false }),
+    new Promise((resolve) => setTimeout(() => resolve(null), 6000)),
+  ]);
+}
+
+async function feChatbot(req, res) {
+  try {
+    const question = String(req.body?.question ?? req.body?.message ?? '').trim();
+    if (!question) {
+      return res.status(400).json({
+        status: 'fail',
+        message: 'Pertanyaan tidak boleh kosong.',
+      });
+    }
+
+    const history = Array.isArray(req.body?.history) ? req.body.history : [];
+    const result = await answerChatbot({
+      question,
+      history,
+      getProcurementSnapshot: getProcurementSnapshotForChat,
+    });
+
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+}
 module.exports = {
   feLogin,
   feMe,
@@ -1191,4 +1229,9 @@ module.exports = {
   feGetProcurementStatus,
   feGetProcurementInsights,
   feRefreshProcurement,
+  feGetProcurement,
+  feGetProcurementStatus,
+  feGetProcurementInsights,
+  feRefreshProcurement,
+  feChatbot,
 };
