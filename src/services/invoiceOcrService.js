@@ -3,22 +3,48 @@ const stringSimilarity = require('string-similarity');
 const sharp = require('sharp');
 const db = require('../config/db');
 
+const OCR_LANG = process.env.OCR_LANG || 'ind';
+const OCR_CACHE_PATH = process.env.OCR_CACHE_PATH || '/tmp';
+
+let workerPromise = null;
+
 /**
- * Membersihkan & menajamkan gambar faktur sebelum masuk ke Tesseract OCR
+ * Inisialisasi ulang worker Tesseract (di-reuse antar request)
+ */
+async function getOcrWorker() {
+  if (!workerPromise) {
+    workerPromise = Tesseract.createWorker(OCR_LANG, 1, {
+      cachePath: OCR_CACHE_PATH,
+    }).catch((err) => {
+      workerPromise = null;
+      throw err;
+    });
+  }
+  return workerPromise;
+}
+
+/**
+ * Membersihkan, menajamkan, dan membatasi resolusi gambar faktur
+ * agar proses Tesseract cepat dan hemat memori
  */
 async function preprocessImage(imageBuffer) {
   const metadata = await sharp(imageBuffer).metadata();
+
   let pipeline = sharp(imageBuffer)
+    .rotate() // Auto-rotate sesuai orientasi EXIF foto HP
     .grayscale() // Ubah ke hitam-putih abu-abu
     .normalize() // Tingkatkan kontras teks vs latar belakang
-    .sharpen();  // Pertajam tepi huruf
+    .sharpen(); // Pertajam tepi huruf
 
-  // Jika gambar terlalu kecil (< 1500px), perbesar agar huruf kecil terbaca jelas
-  if (metadata.width && metadata.width < 1500) {
-    pipeline = pipeline.resize({ width: 1800, withoutEnlargement: false });
+  if (metadata.width && metadata.width > 1200) {
+    // Perkecil foto resolusi besar agar OCR tidak lambat
+    pipeline = pipeline.resize({ width: 1200, withoutEnlargement: true });
+  } else if (metadata.width && metadata.width < 900) {
+    // Perbesar gambar kecil secukupnya agar huruf tetap terbaca
+    pipeline = pipeline.resize({ width: 1200, withoutEnlargement: false });
   }
 
-  return pipeline.png().toBuffer();
+  return pipeline.jpeg({ quality: 88 }).toBuffer();
 }
 
 /**
@@ -26,16 +52,10 @@ async function preprocessImage(imageBuffer) {
  */
 async function extractTextFromImage(imageBuffer) {
   const cleanedBuffer = await preprocessImage(imageBuffer);
+  const worker = await getOcrWorker();
 
-  const { data } = await Tesseract.recognize(cleanedBuffer, 'ind+eng', {
-    logger: (m) => {
-      if (m.status === 'recognizing text') {
-        process.stdout.write(`\rOCR Progress: ${Math.round(m.progress * 100)}%`);
-      }
-    },
-  });
-  console.log('');
-  return data.text;
+  const { data } = await worker.recognize(cleanedBuffer);
+  return data.text || '';
 }
 
 /**
@@ -75,23 +95,31 @@ async function parseAndMatchInvoice(rawText) {
   }
 
   const [products] = await db.query(
-    'SELECT id, name, sell_unit, buy_unit, pack_content, sell_price FROM products'
+    'SELECT id, name, sell_unit, buy_unit, pack_content, sell_price FROM products WHERE is_active = TRUE'
   );
   const productNames = products.map((p) => p.name.toLowerCase());
 
   const items = [];
   for (const line of lines) {
-    if (/^(no|nama|barang|obat|qty|jumlah|harga|diskon|total|ppn|subtotal|terbilang|hormat|penerima)/i.test(line)) {
+    if (
+      /^(no|nama|barang|obat|qty|jumlah|harga|diskon|total|ppn|subtotal|terbilang|hormat|penerima)/i.test(
+        line
+      )
+    ) {
       continue;
     }
 
-    const itemMatch = line.match(/^([A-Za-z0-9\s\.\-\(\)\/%]+?)\s+(\d+)\s+(box|botol|strip|pcs|tube|fls|amp|vial|dus|sachet|tablet|kapsul)?\s*([\d\.,]+)?/i);
+    const itemMatch = line.match(
+      /^([A-Za-z0-9\s\.\-\(\)\/%]+?)\s+(\d+)\s+(box|botol|strip|pcs|tube|fls|amp|vial|dus|sachet|tablet|kapsul)?\s*([\d\.,]+)?/i
+    );
 
     if (itemMatch) {
       const detectedName = itemMatch[1].trim();
       const qty = parseInt(itemMatch[2], 10) || 1;
       const unit = (itemMatch[3] || 'Box').trim();
-      const rawPrice = itemMatch[4] ? itemMatch[4].replace(/[\.,](?=\d{3})/g, '').replace(',', '.') : '0';
+      const rawPrice = itemMatch[4]
+        ? itemMatch[4].replace(/[\.,](?=\d{3})/g, '').replace(',', '.')
+        : '0';
       const unitPrice = parseFloat(rawPrice) || 0;
 
       if (detectedName.length < 4 || /^\d+$/.test(detectedName)) continue;

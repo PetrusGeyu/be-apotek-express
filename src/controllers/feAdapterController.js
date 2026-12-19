@@ -533,6 +533,25 @@ async function feDeleteSupplier(req, res) {
 async function feGetStockIn(req, res) {
   try {
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const singleDate = req.query.tanggal || null;
+    const startDate = req.query.start_date || req.query.tanggal_awal || req.query.from || singleDate || null;
+    const endDate = req.query.end_date || req.query.tanggal_akhir || req.query.to || singleDate || null;
+
+    const conditions = [];
+    const params = [];
+
+    if (startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      conditions.push('DATE(COALESCE(pi.purchase_date, CURDATE())) >= ?');
+      params.push(startDate);
+    }
+    if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+      conditions.push('DATE(COALESCE(pi.purchase_date, CURDATE())) <= ?');
+      params.push(endDate);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    params.push(limit);
+
     const [rows] = await db.query(
       `SELECT sb.id, DATE_FORMAT(COALESCE(pi.purchase_date, CURDATE()), '%Y-%m-%d') AS tanggal_pencatatan,
               pi.supplier_id, COALESCE(s.name, 'Supplier Umum') AS nama_supplier,
@@ -544,9 +563,10 @@ async function feGetStockIn(req, res) {
        JOIN products p ON sb.product_id = p.id
        LEFT JOIN purchase_invoices pi ON sb.invoice_id = pi.id
        LEFT JOIN suppliers s ON pi.supplier_id = s.id
+       ${whereClause}
        ORDER BY sb.id DESC
        LIMIT ?`,
-      [limit]
+      params
     );
 
     const data = rows.map((r) => ({
@@ -876,6 +896,25 @@ async function feScanNota(req, res) {
 async function feGetStockOut(req, res) {
   try {
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const singleDate = req.query.tanggal || null;
+    const startDate = req.query.start_date || req.query.tanggal_awal || req.query.from || singleDate || null;
+    const endDate = req.query.end_date || req.query.tanggal_akhir || req.query.to || singleDate || null;
+
+    const conditions = [];
+    const params = [];
+
+    if (startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      conditions.push('tanggal_pencatatan >= ?');
+      params.push(startDate);
+    }
+    if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+      conditions.push('tanggal_pencatatan <= ?');
+      params.push(endDate);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    params.push(limit);
+
     const [rows] = await db.query(
       `SELECT id, tanggal_pencatatan, id_produk, nama_produk, jumlah_keluar, satuan,
               tanggal_kedaluwarsa, alasan_keluar, keterangan_keluar, stok_sekarang
@@ -918,9 +957,10 @@ async function feGetStockOut(req, res) {
          JOIN products p ON si.product_id = p.id
          LEFT JOIN stock_batches sb ON si.batch_id = sb.id
        ) AS gabungan
+       ${whereClause}
        ORDER BY tanggal_pencatatan DESC, sort_num DESC, id DESC
        LIMIT ?`,
-      [limit]
+      params
     );
 
     const data = rows.map((r) => ({
@@ -934,7 +974,6 @@ async function feGetStockOut(req, res) {
     return res.status(500).json({ message: err.message });
   }
 }
-
 // Memotong stok memakai algoritma FEFO baik untuk penjualan maupun adjustment
 async function feCreateStockOut(req, res) {
   const { tanggal_pencatatan, id_produk, jumlah_keluar, alasan_keluar, keterangan_keluar } = req.body || {};
