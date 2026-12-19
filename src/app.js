@@ -94,6 +94,11 @@ app.use('/api/invoices', invoiceRoutes);
 app.use('/api/sales', saleRoutes);
 app.use('/api/inventory', inventoryRoutes);
 app.post('/api/chatbot', verifyToken, fe.feChatbot);
+app.put('/api/stock/masuk/:id', verifyToken, fe.feUpdateStockIn);
+app.delete('/api/stock/masuk/:id', verifyToken, fe.feDeleteStockIn);
+
+app.put('/api/stock/keluar/:id', verifyToken, fe.feUpdateStockOut);
+app.delete('/api/stock/keluar/:id', verifyToken, fe.feDeleteStockOut);
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {

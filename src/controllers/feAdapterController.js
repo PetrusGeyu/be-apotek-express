@@ -3,13 +3,13 @@ const jwt = require('jsonwebtoken');
 const db = require('../config/db');
 const { extractTextFromImage, parseAndMatchInvoice } = require('../services/invoiceOcrService');
 const { answerChatbot } = require('../services/chatbotService');
-const JWT_SECRET = process.env.JWT_SECRET || 'rahasia_apotek_afhiat_farma_2026';
-
 const {
   getWibDateString,
   checkAiHealth,
   predictBatch,
 } = require('../services/aiClient');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'rahasia_apotek_afhiat_farma_2026';
 
 function mapUserForFe(user) {
   return {
@@ -18,6 +18,20 @@ function mapUserForFe(user) {
     nama_lengkap: user.name,
     role: user.role === 'ADMIN' ? 'pemilik' : 'pengelola',
   };
+}
+
+function parseStockOutId(rawId) {
+  const s = String(rawId || '').trim().toUpperCase();
+  if (s.startsWith('SALE-')) {
+    const id = parseInt(s.slice(5), 10);
+    return Number.isInteger(id) && id > 0 ? { type: 'SALE', id } : null;
+  }
+  if (s.startsWith('ADJ-')) {
+    const id = parseInt(s.slice(4), 10);
+    return Number.isInteger(id) && id > 0 ? { type: 'ADJ', id } : null;
+  }
+  const id = parseInt(s, 10);
+  return Number.isInteger(id) && id > 0 ? { type: 'ADJ', id } : null;
 }
 
 // ==========================================
@@ -108,7 +122,6 @@ async function feDashboard(req, res) {
       ORDER BY s.transaction_date DESC
     `);
 
-    // Low stock
     const lowStock = products
       .map((p) => ({ ...p, stok_saat_ini: Number(p.stok_saat_ini) }))
       .filter((p) => p.stok_saat_ini < p.stok_minimum)
@@ -125,7 +138,6 @@ async function feDashboard(req, res) {
         };
       });
 
-    // Trend helper
     const buildTrend = (days) => {
       const formatBulan = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
       const maxDate = salesRows.length ? new Date(salesRows[0].tanggal) : new Date();
@@ -172,7 +184,6 @@ async function feDashboard(req, res) {
     const trend7 = buildTrend(7);
     const trend30 = buildTrend(30);
 
-    // Distribusi kategori & Top produk
     const catMap = new Map();
     const prodMap = new Map();
     const trxAll = new Set();
@@ -236,7 +247,7 @@ async function feDashboard(req, res) {
         penjualan_total_unit: totalUnitAll,
         penjualan_total_nominal: totalNominalAll,
         jumlah_transaksi: trxAll.size,
-        periode: salesRows[0]?.tanggal?.slice(0, 7) || new Date().toISOString().slice(0, 7),
+        periode: salesRows[0]?.tanggal?.slice(0, 7) || getWibDateString().slice(0, 7),
         total_prioritas_pengadaan: lowStock.length,
         sparkline: trend7.data.map((d) => d.total_nominal),
       },
@@ -333,12 +344,21 @@ async function feCreateProduct(req, res) {
     const harga = Number(b.harga_jual ?? b.sell_price);
     const min = Number(b.stok_minimum ?? b.min_stock);
     const stokAwal = Math.max(0, Number(b.stok_saat_ini) || 0);
+    const rawBuyPrice =
+      b.harga_beli !== undefined && b.harga_beli !== null && b.harga_beli !== ''
+        ? b.harga_beli
+        : b.buy_price !== undefined && b.buy_price !== null && b.buy_price !== ''
+          ? b.buy_price
+          : 0;
+    const hargaBeliAwal = Number.isFinite(Number(rawBuyPrice)) && Number(rawBuyPrice) >= 0
+      ? Number(rawBuyPrice)
+      : 0;
 
     if (!id || !nama || !satuan || Number.isNaN(harga) || Number.isNaN(min)) {
       return res.status(400).json({ message: 'Kolom wajib produk harus diisi dengan benar.' });
     }
 
-    let [catRows] = await db.query('SELECT id FROM categories WHERE name = ? LIMIT 1', [kategori]);
+    const [catRows] = await db.query('SELECT id FROM categories WHERE name = ? LIMIT 1', [kategori]);
     let catId;
     if (catRows.length > 0) {
       catId = catRows[0].id;
@@ -356,14 +376,24 @@ async function feCreateProduct(req, res) {
     if (stokAwal > 0) {
       await db.query(
         `INSERT INTO stock_batches (product_id, initial_qty, current_qty, unit, buy_price, expiry_date)
-         VALUES (?, ?, ?, ?, 0, DATE_ADD(CURDATE(), INTERVAL 2 YEAR))`,
-        [id, stokAwal, stokAwal, satuan]
+         VALUES (?, ?, ?, ?, ?, DATE_ADD(CURDATE(), INTERVAL 2 YEAR))`,
+        [id, stokAwal, stokAwal, satuan, hargaBeliAwal]
       );
     }
 
     return res.status(201).json({
       message: 'Produk berhasil ditambahkan.',
-      data: { id_produk: id, nama_produk: nama, kategori, satuan, satuan_beli: satuanBeli, isi_per_kemasan: isiKemasan, harga_jual: harga, stok_minimum: min, stok_saat_ini: stokAwal },
+      data: {
+        id_produk: id,
+        nama_produk: nama,
+        kategori,
+        satuan,
+        satuan_beli: satuanBeli,
+        isi_per_kemasan: isiKemasan,
+        harga_jual: harga,
+        stok_minimum: min,
+        stok_saat_ini: stokAwal,
+      },
     });
   } catch (err) {
     if (err.code === 'ER_DUP_ENTRY') {
@@ -384,7 +414,9 @@ async function feUpdateProduct(req, res) {
     let catId = cur.category_id;
     if (b.kategori) {
       const [catRows] = await db.query('SELECT id FROM categories WHERE name = ? LIMIT 1', [b.kategori.trim()]);
-      catId = catRows.length ? catRows[0].id : (await db.query('INSERT INTO categories (name) VALUES (?)', [b.kategori.trim()]))[0].insertId;
+      catId = catRows.length
+        ? catRows[0].id
+        : (await db.query('INSERT INTO categories (name) VALUES (?)', [b.kategori.trim()]))[0].insertId;
     }
 
     await db.query(
@@ -458,7 +490,13 @@ async function feCreateSupplier(req, res) {
     );
     return res.status(201).json({
       message: 'Supplier berhasil ditambahkan.',
-      data: { id: ins.insertId, nama_supplier: nama_supplier.trim(), kontak: kontak || '', alamat: alamat || '', lead_time_hari: Number(lead_time_hari) || 2 },
+      data: {
+        id: ins.insertId,
+        nama_supplier: nama_supplier.trim(),
+        kontak: kontak || '',
+        alamat: alamat || '',
+        lead_time_hari: Number(lead_time_hari) || 2,
+      },
     });
   } catch (err) {
     return res.status(500).json({ message: err.message });
@@ -490,60 +528,97 @@ async function feDeleteSupplier(req, res) {
 }
 
 // ==========================================
-// 5. STOCK IN, SCAN NOTA OCR & STOCK OUT (FEFO)
+// 5. STOCK IN, SCAN NOTA OCR & STOCK OUT (FEFO + CRUD)
 // ==========================================
 async function feGetStockIn(req, res) {
   try {
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 20));
-    const [rows] = await db.query(`
-      SELECT sb.id, DATE_FORMAT(COALESCE(pi.purchase_date, CURDATE()), '%Y-%m-%d') AS tanggal_pencatatan,
-             pi.supplier_id, COALESCE(s.name, 'Supplier Umum') AS nama_supplier,
-             sb.product_id AS id_produk, p.name AS nama_produk, sb.initial_qty AS jumlah_masuk,
-             sb.unit AS satuan, DATE_FORMAT(sb.expiry_date, '%Y-%m-%d') AS tanggal_kedaluwarsa,
-             (SELECT COALESCE(SUM(current_qty), 0) FROM stock_batches WHERE product_id = sb.product_id) AS stok_sekarang
-      FROM stock_batches sb
-      JOIN products p ON sb.product_id = p.id
-      LEFT JOIN purchase_invoices pi ON sb.invoice_id = pi.id
-      LEFT JOIN suppliers s ON pi.supplier_id = s.id
-      ORDER BY sb.id DESC
-      LIMIT ?
-    `, [limit]);
-    return res.json({ data: rows });
+    const [rows] = await db.query(
+      `SELECT sb.id, DATE_FORMAT(COALESCE(pi.purchase_date, CURDATE()), '%Y-%m-%d') AS tanggal_pencatatan,
+              pi.supplier_id, COALESCE(s.name, 'Supplier Umum') AS nama_supplier,
+              sb.product_id AS id_produk, p.name AS nama_produk, sb.initial_qty AS jumlah_masuk,
+              sb.unit AS satuan, sb.buy_price, sb.buy_price AS harga_beli,
+              DATE_FORMAT(sb.expiry_date, '%Y-%m-%d') AS tanggal_kedaluwarsa,
+              (SELECT COALESCE(SUM(current_qty), 0) FROM stock_batches WHERE product_id = sb.product_id AND current_qty > 0) AS stok_sekarang
+       FROM stock_batches sb
+       JOIN products p ON sb.product_id = p.id
+       LEFT JOIN purchase_invoices pi ON sb.invoice_id = pi.id
+       LEFT JOIN suppliers s ON pi.supplier_id = s.id
+       ORDER BY sb.id DESC
+       LIMIT ?`,
+      [limit]
+    );
+
+    const data = rows.map((r) => ({
+      ...r,
+      jumlah_masuk: Number(r.jumlah_masuk || 0),
+      buy_price: Number(r.buy_price || 0),
+      harga_beli: Number(r.harga_beli || 0),
+      stok_sekarang: Number(r.stok_sekarang || 0),
+    }));
+
+    return res.json({ data });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
 }
 
 async function feCreateStockIn(req, res) {
-  const { tanggal_pencatatan, nama_supplier, id_produk, jumlah_masuk, satuan, tanggal_kedaluwarsa } = req.body || {};
+  const {
+    tanggal_pencatatan,
+    nama_supplier,
+    id_produk,
+    jumlah_masuk,
+    satuan,
+    harga_beli,
+    buy_price,
+    tanggal_kedaluwarsa,
+  } = req.body || {};
+
+  const prodId = String(id_produk || '').trim().toUpperCase();
+  const supName = String(nama_supplier || '').trim();
   const qty = Number(jumlah_masuk) || 0;
-  if (!id_produk || !nama_supplier || qty <= 0) {
+  const rawBuyPrice =
+    harga_beli !== undefined && harga_beli !== null && harga_beli !== ''
+      ? harga_beli
+      : buy_price !== undefined && buy_price !== null && buy_price !== ''
+        ? buy_price
+        : 0;
+  const unitBuyPrice = Number(rawBuyPrice);
+
+  if (!prodId || !supName || qty <= 0) {
     return res.status(400).json({ message: 'Produk, supplier, dan jumlah masuk (> 0) wajib diisi.' });
+  }
+  if (!Number.isFinite(unitBuyPrice) || unitBuyPrice < 0) {
+    return res.status(400).json({ message: 'Harga beli harus berupa angka >= 0.' });
   }
 
   const conn = await db.getConnection();
   try {
     await conn.beginTransaction();
 
-    const [supRows] = await conn.query('SELECT id FROM suppliers WHERE name = ? LIMIT 1', [nama_supplier.trim()]);
+    const [supRows] = await conn.query('SELECT id FROM suppliers WHERE name = ? LIMIT 1', [supName]);
     const supplierId = supRows.length
       ? supRows[0].id
-      : (await conn.query('INSERT INTO suppliers (name) VALUES (?)', [nama_supplier.trim()]))[0].insertId;
+      : (await conn.query('INSERT INTO suppliers (name) VALUES (?)', [supName]))[0].insertId;
 
-    const [prodRows] = await conn.query('SELECT name, sell_unit FROM products WHERE id = ?', [id_produk.trim().toUpperCase()]);
+    const [prodRows] = await conn.query('SELECT name, sell_unit FROM products WHERE id = ?', [prodId]);
     if (prodRows.length === 0) throw new Error('Produk tidak ditemukan.');
 
-    const purDate = tanggal_pencatatan || new Date().toISOString().slice(0, 10);
+    const purDate = tanggal_pencatatan || getWibDateString();
     const expDate = tanggal_kedaluwarsa || '2028-12-31';
+    const finalUnit = String(satuan || '').trim() || prodRows[0].sell_unit;
+    const totalAmount = qty * unitBuyPrice;
+    const invNumber = `IN-${Date.now()}-${Math.floor(Math.random() * 90 + 10)}`;
 
     const [invRes] = await conn.query(
-      'INSERT INTO purchase_invoices (supplier_id, invoice_number, purchase_date, total_amount) VALUES (?, ?, ?, 0)',
-      [supplierId, `IN-${Date.now().toString().slice(-6)}`, purDate]
+      'INSERT INTO purchase_invoices (supplier_id, invoice_number, purchase_date, total_amount) VALUES (?, ?, ?, ?)',
+      [supplierId, invNumber, purDate, totalAmount]
     );
 
     const [batchRes] = await conn.query(
-      'INSERT INTO stock_batches (product_id, invoice_id, initial_qty, current_qty, unit, buy_price, expiry_date) VALUES (?, ?, ?, ?, ?, 0, ?)',
-      [id_produk.trim().toUpperCase(), invRes.insertId, qty, qty, satuan || prodRows[0].sell_unit, expDate]
+      'INSERT INTO stock_batches (product_id, invoice_id, initial_qty, current_qty, unit, buy_price, expiry_date) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [prodId, invRes.insertId, qty, qty, finalUnit, unitBuyPrice, expDate]
     );
 
     await conn.commit();
@@ -552,17 +627,200 @@ async function feCreateStockIn(req, res) {
       data: {
         id: batchRes.insertId,
         tanggal_pencatatan: purDate,
-        nama_supplier: nama_supplier.trim(),
-        id_produk: id_produk.trim().toUpperCase(),
+        nama_supplier: supName,
+        id_produk: prodId,
         nama_produk: prodRows[0].name,
         jumlah_masuk: qty,
-        satuan: satuan || prodRows[0].sell_unit,
+        satuan: finalUnit,
+        buy_price: unitBuyPrice,
+        harga_beli: unitBuyPrice,
+        total_harga: totalAmount,
         tanggal_kedaluwarsa: expDate,
       },
     });
   } catch (err) {
     await conn.rollback();
     return res.status(400).json({ message: err.message });
+  } finally {
+    conn.release();
+  }
+}
+
+async function feUpdateStockIn(req, res) {
+  const batchId = parseInt(req.params.id, 10);
+  if (!Number.isInteger(batchId) || batchId <= 0) {
+    return res.status(400).json({ message: 'ID stok masuk tidak valid.' });
+  }
+
+  const {
+    tanggal_pencatatan,
+    nama_supplier,
+    jumlah_masuk,
+    satuan,
+    harga_beli,
+    buy_price,
+    tanggal_kedaluwarsa,
+  } = req.body || {};
+
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const [rows] = await conn.query(
+      `SELECT sb.*, pi.supplier_id, pi.purchase_date
+       FROM stock_batches sb
+       LEFT JOIN purchase_invoices pi ON sb.invoice_id = pi.id
+       WHERE sb.id = ?
+       FOR UPDATE`,
+      [batchId]
+    );
+    if (rows.length === 0) {
+      await conn.rollback();
+      return res.status(404).json({ message: 'Data stok masuk tidak ditemukan.' });
+    }
+
+    const batch = rows[0];
+    const oldInitial = Number(batch.initial_qty);
+    const oldCurrent = Number(batch.current_qty);
+    const usedQty = oldInitial - oldCurrent;
+
+    const newInitial = jumlah_masuk !== undefined ? Number(jumlah_masuk) : oldInitial;
+    if (!Number.isFinite(newInitial) || newInitial <= 0) {
+      throw new Error('Jumlah masuk harus berupa angka > 0.');
+    }
+    if (newInitial < usedQty) {
+      throw new Error(
+        `Jumlah masuk tidak boleh kurang dari stok yang sudah terpakai (${usedQty}).`
+      );
+    }
+
+    const rawPrice =
+      harga_beli !== undefined && harga_beli !== null && harga_beli !== ''
+        ? harga_beli
+        : buy_price !== undefined && buy_price !== null && buy_price !== ''
+          ? buy_price
+          : batch.buy_price;
+    const newBuyPrice = Number(rawPrice);
+    if (!Number.isFinite(newBuyPrice) || newBuyPrice < 0) {
+      throw new Error('Harga beli harus berupa angka >= 0.');
+    }
+
+    const newCurrent = newInitial - usedQty;
+    const newUnit = satuan !== undefined ? String(satuan).trim() || batch.unit : batch.unit;
+    const newExpDate = tanggal_kedaluwarsa || batch.expiry_date;
+
+    await conn.query(
+      `UPDATE stock_batches
+       SET initial_qty = ?, current_qty = ?, unit = ?, buy_price = ?, expiry_date = ?
+       WHERE id = ?`,
+      [newInitial, newCurrent, newUnit, newBuyPrice, newExpDate, batchId]
+    );
+
+    if (batch.invoice_id) {
+      let supplierId = batch.supplier_id;
+      if (nama_supplier && String(nama_supplier).trim()) {
+        const supName = String(nama_supplier).trim();
+        const [supRows] = await conn.query('SELECT id FROM suppliers WHERE name = ? LIMIT 1', [supName]);
+        supplierId = supRows.length
+          ? supRows[0].id
+          : (await conn.query('INSERT INTO suppliers (name) VALUES (?)', [supName]))[0].insertId;
+      }
+
+      const purDate = tanggal_pencatatan || batch.purchase_date || getWibDateString();
+      const [[sumRow]] = await conn.query(
+        'SELECT COALESCE(SUM(initial_qty * buy_price), 0) AS total_amount FROM stock_batches WHERE invoice_id = ?',
+        [batch.invoice_id]
+      );
+
+      await conn.query(
+        'UPDATE purchase_invoices SET supplier_id = ?, purchase_date = ?, total_amount = ? WHERE id = ?',
+        [supplierId, purDate, Number(sumRow.total_amount || 0), batch.invoice_id]
+      );
+    }
+
+    await conn.commit();
+    return res.json({
+      message: 'Data stok masuk berhasil diperbarui.',
+      data: {
+        id: batchId,
+        jumlah_masuk: newInitial,
+        stok_tersisa_batch: newCurrent,
+        satuan: newUnit,
+        buy_price: newBuyPrice,
+        harga_beli: newBuyPrice,
+        tanggal_kedaluwarsa:
+          newExpDate instanceof Date ? newExpDate.toISOString().slice(0, 10) : newExpDate,
+      },
+    });
+  } catch (err) {
+    await conn.rollback();
+    return res.status(400).json({ message: err.message });
+  } finally {
+    conn.release();
+  }
+}
+
+async function feDeleteStockIn(req, res) {
+  const batchId = parseInt(req.params.id, 10);
+  if (!Number.isInteger(batchId) || batchId <= 0) {
+    return res.status(400).json({ message: 'ID stok masuk tidak valid.' });
+  }
+
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const [rows] = await conn.query('SELECT * FROM stock_batches WHERE id = ? FOR UPDATE', [batchId]);
+    if (rows.length === 0) {
+      await conn.rollback();
+      return res.status(404).json({ message: 'Data stok masuk tidak ditemukan.' });
+    }
+
+    const batch = rows[0];
+    if (Number(batch.current_qty) < Number(batch.initial_qty)) {
+      await conn.rollback();
+      return res.status(409).json({
+        message: 'Batch ini sudah sebagian/seluruhnya terpakai sehingga tidak dapat dihapus.',
+      });
+    }
+
+    const [[saleRef]] = await conn.query(
+      'SELECT COUNT(*) AS cnt FROM sale_items WHERE batch_id = ?',
+      [batchId]
+    );
+    const [[adjRef]] = await conn.query(
+      'SELECT COUNT(*) AS cnt FROM stock_adjustments WHERE batch_id = ?',
+      [batchId]
+    );
+    if (Number(saleRef.cnt) > 0 || Number(adjRef.cnt) > 0) {
+      await conn.rollback();
+      return res.status(409).json({
+        message: 'Batch ini sudah tercatat pada riwayat penjualan/penyesuaian sehingga tidak dapat dihapus.',
+      });
+    }
+
+    await conn.query('DELETE FROM stock_batches WHERE id = ?', [batchId]);
+
+    if (batch.invoice_id) {
+      const [[leftover]] = await conn.query(
+        'SELECT COUNT(*) AS cnt, COALESCE(SUM(initial_qty * buy_price), 0) AS total_amount FROM stock_batches WHERE invoice_id = ?',
+        [batch.invoice_id]
+      );
+      if (Number(leftover.cnt) === 0) {
+        await conn.query('DELETE FROM purchase_invoices WHERE id = ?', [batch.invoice_id]);
+      } else {
+        await conn.query('UPDATE purchase_invoices SET total_amount = ? WHERE id = ?', [
+          Number(leftover.total_amount || 0),
+          batch.invoice_id,
+        ]);
+      }
+    }
+
+    await conn.commit();
+    return res.json({ message: 'Data stok masuk berhasil dihapus.' });
+  } catch (err) {
+    await conn.rollback();
+    return res.status(500).json({ message: err.message });
   } finally {
     conn.release();
   }
@@ -606,7 +864,7 @@ async function feScanNota(req, res) {
         satuan_beli: matched ? matched.buy_unit : firstItem?.unit || 'Box',
         isi_per_kemasan: matched ? matched.pack_content : 1,
         satuan: matched ? matched.sell_unit : 'Strip',
-        tanggal_pencatatan: parsed.invoice_date || new Date().toISOString().slice(0, 10),
+        tanggal_pencatatan: parsed.invoice_date || getWibDateString(),
         tanggal_kedaluwarsa: firstItem?.expiry_date || '2028-12-31',
       },
     });
@@ -618,18 +876,60 @@ async function feScanNota(req, res) {
 async function feGetStockOut(req, res) {
   try {
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 20));
-    const [rows] = await db.query(`
-      SELECT sa.id, DATE_FORMAT(sa.recorded_date, '%Y-%m-%d') AS tanggal_pencatatan,
-             sa.product_id AS id_produk, p.name AS nama_produk, sa.quantity_out AS jumlah_keluar,
-             sa.unit AS satuan, DATE_FORMAT(sa.expiry_date, '%Y-%m-%d') AS tanggal_kedaluwarsa,
-             'penyesuaian' AS alasan_keluar, sa.reason AS keterangan_keluar,
-             (SELECT COALESCE(SUM(current_qty), 0) FROM stock_batches WHERE product_id = sa.product_id) AS stok_sekarang
-      FROM stock_adjustments sa
-      JOIN products p ON sa.product_id = p.id
-      ORDER BY sa.id DESC
-      LIMIT ?
-    `, [limit]);
-    return res.json({ data: rows });
+    const [rows] = await db.query(
+      `SELECT id, tanggal_pencatatan, id_produk, nama_produk, jumlah_keluar, satuan,
+              tanggal_kedaluwarsa, alasan_keluar, keterangan_keluar, stok_sekarang
+       FROM (
+         SELECT
+           CONCAT('ADJ-', sa.id) AS id,
+           sa.id AS sort_num,
+           DATE_FORMAT(sa.recorded_date, '%Y-%m-%d') AS tanggal_pencatatan,
+           sa.product_id AS id_produk,
+           p.name AS nama_produk,
+           sa.quantity_out AS jumlah_keluar,
+           sa.unit AS satuan,
+           DATE_FORMAT(sa.expiry_date, '%Y-%m-%d') AS tanggal_kedaluwarsa,
+           CASE
+             WHEN sa.reason LIKE '[kedaluwarsa]%' THEN 'kedaluwarsa'
+             WHEN sa.reason LIKE '[rusak]%' THEN 'rusak'
+             ELSE 'penyesuaian'
+           END AS alasan_keluar,
+           sa.reason AS keterangan_keluar,
+           (SELECT COALESCE(SUM(current_qty), 0) FROM stock_batches WHERE product_id = sa.product_id AND current_qty > 0) AS stok_sekarang
+         FROM stock_adjustments sa
+         JOIN products p ON sa.product_id = p.id
+
+         UNION ALL
+
+         SELECT
+           CONCAT('SALE-', si.id) AS id,
+           si.id AS sort_num,
+           DATE_FORMAT(s.transaction_date, '%Y-%m-%d') AS tanggal_pencatatan,
+           si.product_id AS id_produk,
+           p.name AS nama_produk,
+           si.quantity AS jumlah_keluar,
+           si.unit AS satuan,
+           DATE_FORMAT(sb.expiry_date, '%Y-%m-%d') AS tanggal_kedaluwarsa,
+           'penjualan' AS alasan_keluar,
+           CONCAT('Penjualan ', s.id, ' (Rp ', ROUND(si.subtotal), ')') AS keterangan_keluar,
+           (SELECT COALESCE(SUM(current_qty), 0) FROM stock_batches WHERE product_id = si.product_id AND current_qty > 0) AS stok_sekarang
+         FROM sale_items si
+         JOIN sales s ON si.sale_id = s.id
+         JOIN products p ON si.product_id = p.id
+         LEFT JOIN stock_batches sb ON si.batch_id = sb.id
+       ) AS gabungan
+       ORDER BY tanggal_pencatatan DESC, sort_num DESC, id DESC
+       LIMIT ?`,
+      [limit]
+    );
+
+    const data = rows.map((r) => ({
+      ...r,
+      jumlah_keluar: Number(r.jumlah_keluar || 0),
+      stok_sekarang: Number(r.stok_sekarang || 0),
+    }));
+
+    return res.json({ data });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
@@ -654,9 +954,10 @@ async function feCreateStockOut(req, res) {
     const [prodRows] = await conn.query('SELECT id, name, sell_unit, sell_price FROM products WHERE id = ?', [prodId]);
     if (prodRows.length === 0) throw new Error('Produk tidak ditemukan.');
     const product = prodRows[0];
+    const unitPrice = Number(product.sell_price || 0);
 
     const [batches] = await conn.query(
-      'SELECT id, current_qty, expiry_date FROM stock_batches WHERE product_id = ? AND current_qty > 0 ORDER BY expiry_date ASC FOR UPDATE',
+      'SELECT id, current_qty, expiry_date FROM stock_batches WHERE product_id = ? AND current_qty > 0 ORDER BY expiry_date ASC, id ASC FOR UPDATE',
       [prodId]
     );
     const totalAvail = batches.reduce((acc, b) => acc + Number(b.current_qty), 0);
@@ -664,12 +965,12 @@ async function feCreateStockOut(req, res) {
       throw new Error(`Jumlah keluar (${qty}) melebihi stok tersedia (${totalAvail}).`);
     }
 
-    const recDate = tanggal_pencatatan || new Date().toISOString().slice(0, 10);
+    const recDate = tanggal_pencatatan || getWibDateString();
     let remaining = qty;
 
     if (alasan === 'penjualan') {
       const saleId = `TRX-${Date.now()}`;
-      const grandTotal = qty * Number(product.sell_price || 0);
+      const grandTotal = qty * unitPrice;
       await conn.query('INSERT INTO sales (id, transaction_date, grand_total) VALUES (?, ?, ?)', [
         saleId,
         `${recDate} 12:00:00`,
@@ -681,8 +982,8 @@ async function feCreateStockOut(req, res) {
         const take = Math.min(Number(b.current_qty), remaining);
         await conn.query('UPDATE stock_batches SET current_qty = current_qty - ? WHERE id = ?', [take, b.id]);
         await conn.query(
-          'INSERT INTO sale_items (sale_id, product_id, batch_id, quantity, unit_price, subtotal) VALUES (?, ?, ?, ?, ?, ?)',
-          [saleId, prodId, b.id, take, product.sell_price, take * Number(product.sell_price)]
+          'INSERT INTO sale_items (sale_id, product_id, batch_id, quantity, unit, unit_price, subtotal) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [saleId, prodId, b.id, take, product.sell_unit, unitPrice, take * unitPrice]
         );
         remaining -= take;
       }
@@ -714,6 +1015,192 @@ async function feCreateStockOut(req, res) {
   } catch (err) {
     await conn.rollback();
     return res.status(400).json({ message: err.message });
+  } finally {
+    conn.release();
+  }
+}
+
+async function feUpdateStockOut(req, res) {
+  const parsed = parseStockOutId(req.params.id);
+  if (!parsed) {
+    return res.status(400).json({ message: 'ID stok keluar tidak valid (gunakan format ADJ-x atau SALE-x).' });
+  }
+
+  const { tanggal_pencatatan, jumlah_keluar, alasan_keluar, keterangan_keluar } = req.body || {};
+  const conn = await db.getConnection();
+
+  try {
+    await conn.beginTransaction();
+
+    if (parsed.type === 'ADJ') {
+      const [rows] = await conn.query('SELECT * FROM stock_adjustments WHERE id = ? FOR UPDATE', [parsed.id]);
+      if (rows.length === 0) {
+        await conn.rollback();
+        return res.status(404).json({ message: 'Data stok keluar tidak ditemukan.' });
+      }
+
+      const adj = rows[0];
+      const oldQty = Number(adj.quantity_out);
+      const newQty = jumlah_keluar !== undefined ? Number(jumlah_keluar) : oldQty;
+      if (!Number.isFinite(newQty) || newQty <= 0) {
+        throw new Error('Jumlah keluar harus berupa angka > 0.');
+      }
+
+      const delta = newQty - oldQty;
+      if (delta !== 0 && adj.batch_id) {
+        const [bRows] = await conn.query('SELECT current_qty FROM stock_batches WHERE id = ? FOR UPDATE', [adj.batch_id]);
+        if (bRows.length > 0) {
+          if (delta > 0 && Number(bRows[0].current_qty) < delta) {
+            throw new Error(`Penambahan jumlah keluar (${delta}) melebihi sisa stok batch (${bRows[0].current_qty}).`);
+          }
+          await conn.query('UPDATE stock_batches SET current_qty = current_qty - ? WHERE id = ?', [delta, adj.batch_id]);
+        }
+      }
+
+      const newDate = tanggal_pencatatan || adj.recorded_date;
+      const newReason =
+        alasan_keluar || keterangan_keluar
+          ? `[${String(alasan_keluar || 'penyesuaian').trim().toLowerCase()}] ${String(keterangan_keluar || '').trim()}`.trim()
+          : adj.reason;
+
+      await conn.query(
+        'UPDATE stock_adjustments SET recorded_date = ?, quantity_out = ?, reason = ? WHERE id = ?',
+        [newDate, newQty, newReason, parsed.id]
+      );
+
+      await conn.commit();
+      return res.json({
+        message: 'Data stok keluar berhasil diperbarui.',
+        data: { id: `ADJ-${parsed.id}`, jumlah_keluar: newQty, keterangan_keluar: newReason },
+      });
+    }
+
+    // parsed.type === 'SALE'
+    const [rows] = await conn.query('SELECT * FROM sale_items WHERE id = ? FOR UPDATE', [parsed.id]);
+    if (rows.length === 0) {
+      await conn.rollback();
+      return res.status(404).json({ message: 'Data penjualan tidak ditemukan.' });
+    }
+
+    const si = rows[0];
+    const oldQty = Number(si.quantity);
+    const newQty = jumlah_keluar !== undefined ? Number(jumlah_keluar) : oldQty;
+    if (!Number.isFinite(newQty) || newQty <= 0) {
+      throw new Error('Jumlah keluar harus berupa angka > 0.');
+    }
+
+    const delta = newQty - oldQty;
+    if (delta !== 0 && si.batch_id) {
+      const [bRows] = await conn.query('SELECT current_qty FROM stock_batches WHERE id = ? FOR UPDATE', [si.batch_id]);
+      if (bRows.length > 0) {
+        if (delta > 0 && Number(bRows[0].current_qty) < delta) {
+          throw new Error(`Penambahan jumlah penjualan (${delta}) melebihi sisa stok batch (${bRows[0].current_qty}).`);
+        }
+        await conn.query('UPDATE stock_batches SET current_qty = current_qty - ? WHERE id = ?', [delta, si.batch_id]);
+      }
+    }
+
+    const newSubtotal = newQty * Number(si.unit_price || 0);
+    await conn.query('UPDATE sale_items SET quantity = ?, subtotal = ? WHERE id = ?', [
+      newQty,
+      newSubtotal,
+      parsed.id,
+    ]);
+
+    const [[sumRow]] = await conn.query(
+      'SELECT COALESCE(SUM(subtotal), 0) AS grand_total FROM sale_items WHERE sale_id = ?',
+      [si.sale_id]
+    );
+    if (tanggal_pencatatan) {
+      await conn.query('UPDATE sales SET grand_total = ?, transaction_date = ? WHERE id = ?', [
+        Number(sumRow.grand_total || 0),
+        `${tanggal_pencatatan} 12:00:00`,
+        si.sale_id,
+      ]);
+    } else {
+      await conn.query('UPDATE sales SET grand_total = ? WHERE id = ?', [
+        Number(sumRow.grand_total || 0),
+        si.sale_id,
+      ]);
+    }
+
+    await conn.commit();
+    return res.json({
+      message: 'Data penjualan (stok keluar) berhasil diperbarui.',
+      data: { id: `SALE-${parsed.id}`, jumlah_keluar: newQty, subtotal: newSubtotal },
+    });
+  } catch (err) {
+    await conn.rollback();
+    return res.status(400).json({ message: err.message });
+  } finally {
+    conn.release();
+  }
+}
+
+async function feDeleteStockOut(req, res) {
+  const parsed = parseStockOutId(req.params.id);
+  if (!parsed) {
+    return res.status(400).json({ message: 'ID stok keluar tidak valid (gunakan format ADJ-x atau SALE-x).' });
+  }
+
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    if (parsed.type === 'ADJ') {
+      const [rows] = await conn.query('SELECT * FROM stock_adjustments WHERE id = ? FOR UPDATE', [parsed.id]);
+      if (rows.length === 0) {
+        await conn.rollback();
+        return res.status(404).json({ message: 'Data stok keluar tidak ditemukan.' });
+      }
+
+      const adj = rows[0];
+      if (adj.batch_id) {
+        await conn.query('UPDATE stock_batches SET current_qty = current_qty + ? WHERE id = ?', [
+          Number(adj.quantity_out),
+          adj.batch_id,
+        ]);
+      }
+      await conn.query('DELETE FROM stock_adjustments WHERE id = ?', [parsed.id]);
+
+      await conn.commit();
+      return res.json({ message: 'Data stok keluar berhasil dihapus dan stok batch dikembalikan.' });
+    }
+
+    // parsed.type === 'SALE'
+    const [rows] = await conn.query('SELECT * FROM sale_items WHERE id = ? FOR UPDATE', [parsed.id]);
+    if (rows.length === 0) {
+      await conn.rollback();
+      return res.status(404).json({ message: 'Data penjualan tidak ditemukan.' });
+    }
+
+    const si = rows[0];
+    if (si.batch_id) {
+      await conn.query('UPDATE stock_batches SET current_qty = current_qty + ? WHERE id = ?', [
+        Number(si.quantity),
+        si.batch_id,
+      ]);
+    }
+    await conn.query('DELETE FROM sale_items WHERE id = ?', [parsed.id]);
+
+    const [[leftover]] = await conn.query(
+      'SELECT COUNT(*) AS cnt, COALESCE(SUM(subtotal), 0) AS grand_total FROM sale_items WHERE sale_id = ?',
+      [si.sale_id]
+    );
+    if (Number(leftover.cnt) === 0) {
+      await conn.query('DELETE FROM sales WHERE id = ?', [si.sale_id]);
+    } else {
+      await conn.query('UPDATE sales SET grand_total = ? WHERE id = ?', [
+        Number(leftover.grand_total || 0),
+        si.sale_id,
+      ]);
+    }
+
+    await conn.commit();
+    return res.json({ message: 'Data penjualan berhasil dihapus dan stok batch dikembalikan.' });
+  } catch (err) {
+    await conn.rollback();
+    return res.status(500).json({ message: err.message });
   } finally {
     conn.release();
   }
@@ -805,8 +1292,9 @@ async function feExportHistoryCsv(req, res) {
     return res.status(500).json({ message: err.message });
   }
 }
+
 // ==========================================
-// 6. PROCUREMENT & AI FORECASTING (Modal v2.0.0)
+// 7. PROCUREMENT & AI FORECASTING (Modal v2.0.0)
 // ==========================================
 const AI_CACHE_TTL_MS = Math.max(0, Number(process.env.AI_CACHE_TTL_MS) || 5 * 60 * 1000);
 let procurementCache = {
@@ -875,7 +1363,6 @@ function mapAiPredictionToRow(p, pred, nowIso) {
   const statusRestock = pred?.status_restock;
   const segmen = pred?.segmen || 'Unknown_New_SKU';
 
-  // Fallback lokal untuk SKU di luar 589 registry atau stok null
   if (
     !pred ||
     statusRestock === 'Data Belum Cukup' ||
@@ -948,7 +1435,6 @@ async function computeProcurementData({ forceRefresh = false } = {}) {
     return procurementCache.payload;
   }
 
-  // Patuh ONLY_FULL_GROUP_BY TiDB Cloud
   const [products] = await db.query(`
     SELECT
       p.id AS id_produk,
@@ -971,7 +1457,6 @@ async function computeProcurementData({ forceRefresh = false } = {}) {
   );
   const avgLeadTime = Math.round((Number(ltRow?.avg_lt) || 2) * 10) / 10;
 
-  // Ambil riwayat penjualan 28 hari terakhir (WIB) untuk fitur rolling live
   const dateList = buildLastNDates(todayWib, 28);
   const startDate = dateList[0];
   const [sales28Rows] = await db.query(
@@ -986,7 +1471,6 @@ async function computeProcurementData({ forceRefresh = false } = {}) {
     [startDate, todayWib]
   );
 
-  // Kirim riwayat 28 hari hanya jika DB benar-benar memiliki transaksi live di rentang ini
   const hasLiveSalesWindow = sales28Rows.length > 0;
   const salesMatrix = new Map();
   if (hasLiveSalesWindow) {
@@ -1002,7 +1486,7 @@ async function computeProcurementData({ forceRefresh = false } = {}) {
 
   const nowIso = new Date().toISOString().slice(0, 19);
   let source = 'ai_service';
- let activeModel = 'v2.0-custom-split-hybrid';
+  let activeModel = 'v2.0-custom-split-hybrid';
   let aiSummaryStatus = null;
   let aiError = null;
   let rows = [];
@@ -1041,7 +1525,6 @@ async function computeProcurementData({ forceRefresh = false } = {}) {
       b.rekomendasi_beli - a.rekomendasi_beli
   );
 
-  // Rekap jumlah SKU per segmen model untuk insight dashboard
   const segmentCounts = {};
   for (const r of rows) {
     const key = r.segmen || r.metode_prediksi;
@@ -1069,7 +1552,6 @@ async function computeProcurementData({ forceRefresh = false } = {}) {
     generated_at: nowIso,
   };
 
-  // Cache hasil AI saja; jika sedang fallback, biarkan request berikutnya coba AI lagi
   if (source === 'ai_service') {
     procurementCache = {
       expiresAt: Date.now() + AI_CACHE_TTL_MS,
@@ -1170,7 +1652,7 @@ async function feRefreshProcurement(req, res) {
 }
 
 // ==========================================
-// 7. CHATBOT ASISTEN INVENTARIS (Gemini + Live DB)
+// 8. CHATBOT ASISTEN INVENTARIS (Gemini + Live DB)
 // ==========================================
 async function getProcurementSnapshotForChat({ allowLiveFetch = false } = {}) {
   if (procurementCache.payload && procurementCache.expiresAt > Date.now()) {
@@ -1206,6 +1688,7 @@ async function feChatbot(req, res) {
     return res.status(500).json({ status: 'error', message: err.message });
   }
 }
+
 module.exports = {
   feLogin,
   feMe,
@@ -1220,15 +1703,15 @@ module.exports = {
   feDeleteSupplier,
   feGetStockIn,
   feCreateStockIn,
+  feUpdateStockIn,
+  feDeleteStockIn,
   feScanNota,
   feGetStockOut,
   feCreateStockOut,
+  feUpdateStockOut,
+  feDeleteStockOut,
   feGetHistory,
   feExportHistoryCsv,
- feGetProcurement,
-  feGetProcurementStatus,
-  feGetProcurementInsights,
-  feRefreshProcurement,
   feGetProcurement,
   feGetProcurementStatus,
   feGetProcurementInsights,
