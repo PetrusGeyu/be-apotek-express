@@ -541,11 +541,11 @@ async function feGetStockIn(req, res) {
     const params = [];
 
     if (startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
-      conditions.push('DATE(COALESCE(pi.purchase_date, CURDATE())) >= ?');
+      conditions.push('DATE(pi.purchase_date) >= ?');
       params.push(startDate);
     }
     if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
-      conditions.push('DATE(COALESCE(pi.purchase_date, CURDATE())) <= ?');
+      conditions.push('DATE(pi.purchase_date) <= ?');
       params.push(endDate);
     }
 
@@ -553,7 +553,7 @@ async function feGetStockIn(req, res) {
     params.push(limit);
 
     const [rows] = await db.query(
-      `SELECT sb.id, DATE_FORMAT(COALESCE(pi.purchase_date, CURDATE()), '%Y-%m-%d') AS tanggal_pencatatan,
+      `SELECT sb.id, DATE_FORMAT(pi.purchase_date, '%Y-%m-%d') AS tanggal_pencatatan,
               pi.supplier_id, COALESCE(s.name, 'Supplier Umum') AS nama_supplier,
               sb.product_id AS id_produk, p.name AS nama_produk, sb.initial_qty AS jumlah_masuk,
               sb.unit AS satuan, sb.buy_price, sb.buy_price AS harga_beli,
@@ -571,6 +571,7 @@ async function feGetStockIn(req, res) {
 
     const data = rows.map((r) => ({
       ...r,
+      tanggal_pencatatan: r.tanggal_pencatatan || null,
       jumlah_masuk: Number(r.jumlah_masuk || 0),
       buy_price: Number(r.buy_price || 0),
       harga_beli: Number(r.harga_beli || 0),
@@ -974,6 +975,7 @@ async function feGetStockOut(req, res) {
     return res.status(500).json({ message: err.message });
   }
 }
+
 // Memotong stok memakai algoritma FEFO baik untuk penjualan maupun adjustment
 async function feCreateStockOut(req, res) {
   const { tanggal_pencatatan, id_produk, jumlah_keluar, alasan_keluar, keterangan_keluar } = req.body || {};
@@ -1260,7 +1262,7 @@ async function fetchAllHistoryRows() {
   `);
 
   const [stockIn] = await db.query(`
-    SELECT 'stok_masuk' AS jenis, DATE_FORMAT(COALESCE(pi.purchase_date, CURDATE()), '%Y-%m-%d') AS tanggal,
+    SELECT 'stok_masuk' AS jenis, DATE_FORMAT(pi.purchase_date, '%Y-%m-%d') AS tanggal,
            CONCAT('IN-', sb.id) AS referensi, sb.product_id AS id_produk, p.name AS nama_produk,
            sb.initial_qty AS perubahan_stok, sb.unit AS satuan,
            CONCAT('Dari ', COALESCE(s.name, 'Supplier')) AS keterangan
@@ -1278,7 +1280,9 @@ async function fetchAllHistoryRows() {
     JOIN products p ON sa.product_id = p.id
   `);
 
-  return [...sales, ...stockIn, ...stockOut].sort((a, b) => String(b.tanggal).localeCompare(String(a.tanggal)));
+  return [...sales, ...stockIn, ...stockOut].sort((a, b) =>
+    String(b.tanggal || '').localeCompare(String(a.tanggal || ''))
+  );
 }
 
 async function feGetHistory(req, res) {
